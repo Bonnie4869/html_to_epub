@@ -1,0 +1,138 @@
+/* Local HTML → EPUB engine. No network, dependencies, or execution of imported scripts. */
+(function (root) {
+  'use strict';
+  const xml = value => String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  const cleanText = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const allowed = new Set('p div span h1 h2 h3 h4 h5 h6 br hr em strong b i u s del sub sup blockquote pre code ul ol li dl dt dd table caption thead tbody tfoot tr th td a'.split(' '));
+  const dropped = new Set('script style iframe object embed form input button textarea select link meta base svg math noscript template'.split(' '));
+  function parse(html, filename = '未命名') {
+    if (!cleanText(html)) throw new Error('文件为空，请选择包含正文的 HTML。');
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    let omittedImages = 0;
+    function serialize(node) {
+      if (node.nodeType === 3) return xml(node.nodeValue);
+      if (node.nodeType !== 1) return '';
+      const tag = node.localName.toLowerCase();
+      if (dropped.has(tag)) return '';
+      if (tag === 'img') {
+        omittedImages++;
+        return node.getAttribute('alt') ? `<span>［图片：${xml(node.getAttribute('alt'))}］</span>` : '';
+      }
+      const children = Array.from(node.childNodes).map(serialize).join('');
+      if (!allowed.has(tag)) return children;
+      if (tag === 'br' || tag === 'hr') return `<${tag} />`;
+      // Links keep labels; removing URLs also prevents broken cross-chapter anchors.
+      if (tag === 'a') return `<span>${children}</span>`;
+      return `<${tag}>${children}</${tag}>`;
+    }
+    const title = cleanText(doc.querySelector('#preface .meta h1, h1')?.textContent) || cleanText(doc.title) || filename.replace(/\.html?$/i, '');
+    const author = cleanText(doc.querySelector('#preface [rel="author"], [rel="author"], .byline a')?.textContent) || cleanText(doc.querySelector('meta[name="author"]')?.content);
+    const chapters = [];
+    const ao3 = doc.querySelector('#chapters');
+    if (ao3) {
+      const groups = Array.from(ao3.querySelectorAll('.chapter'));
+      if (groups.length) {
+        groups.forEach((group, i) => {
+          const heading = cleanText(group.querySelector('h2.title, h3.title, h2, h3')?.textContent) || `第 ${i + 1} 章`;
+          const body = group.querySelector('.userstuff[role="article"], .userstuff:not(.notes .userstuff)') || group;
+          let content = serialize(body);
+          group.querySelectorAll('.notes .userstuff').forEach(note => { if (!body.contains(note)) content += `<h3>章节附注</h3>${serialize(note)}`; });
+          chapters.push({ title: heading, content });
+        });
+      } else {
+        const copy = ao3.cloneNode(true);
+        copy.querySelectorAll('.toc-heading').forEach(n => n.remove());
+        chapters.push({ title: '正文', content: serialize(copy) });
+      }
+      const summary = doc.querySelector('#preface .meta blockquote.userstuff');
+      if (summary && chapters.length) chapters[0].content = `<section><h2>简介</h2>${serialize(summary)}</section>` + chapters[0].content;
+      const notes = Array.from(doc.querySelectorAll('#afterword .userstuff')).filter(n => !n.parentElement.closest('.userstuff'));
+      if (notes.length) chapters[chapters.length - 1].content += `<h2>后记</h2>${notes.map(serialize).join('')}`;
+    } else {
+      const body = (doc.querySelector('article, main') || doc.body).cloneNode(true);
+      body.querySelectorAll('script, style, nav, header, footer, form, .toc-heading').forEach(n => n.remove());
+      // Split at top-level chapter headings; retain nested HTML intact.
+      let section = { title: '正文', content: '' };
+      for (const node of body.childNodes) {
+        if (node.nodeType === 1 && /^h[12]$/.test(node.localName) && cleanText(node.textContent)) {
+          if (section.content.replace(/<[^>]+>/g, '').trim()) chapters.push(section);
+          section = { title: cleanText(node.textContent), content: '' };
+        } else section.content += serialize(node);
+      }
+      if (section.content.replace(/<[^>]+>/g, '').trim()) chapters.push(section);
+    }
+    const text = chapters.map(c => c.content.replace(/<[^>]*>/g, '')).join('');
+    if (!cleanText(text)) throw new Error('没有找到可转换的文字正文。');
+    const language = /[\u3400-\u9fff]/.test(text) ? 'zh-CN' : (doc.documentElement.lang || 'en');
+    return { title, author, language, chapters, characters: Array.from(text).length, omittedImages };
+  }
+
+  const encoder = new TextEncoder();
+  const bytes = text => encoder.encode(text);
+  const crcTable = Uint32Array.from({ length: 256 }, (_, n) => {
+    for (let i = 0; i < 8; i++) n = (n & 1) ? 0xedb88320 ^ (n >>> 1) : n >>> 1;
+    return n >>> 0;
+  });
+  function crc32(data) {
+    let crc = 0xffffffff;
+    for (const b of data) crc = crcTable[(crc ^ b) & 255] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+  function concat(parts) {
+    const result = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let offset = 0;
+    for (const part of parts) { result.set(part, offset); offset += part.length; }
+    return result;
+  }
+  function zip(entries) {
+    const files = [], directory = [];
+    let offset = 0;
+    for (const [name, text] of entries) {
+      const data = typeof text === 'string' ? bytes(text) : text;
+      const nameBytes = bytes(name), crc = crc32(data);
+      const header = new Uint8Array(30), h = new DataView(header.buffer);
+      h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true);
+      h.setUint16(6, 0x800, true); h.setUint16(12, 0x21, true);
+      h.setUint32(14, crc, true); h.setUint32(18, data.length, true); h.setUint32(22, data.length, true); h.setUint16(26, nameBytes.length, true);
+      files.push(header, nameBytes, data);
+      const central = new Uint8Array(46), c = new DataView(central.buffer);
+      c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true);
+      c.setUint16(8, 0x800, true); c.setUint16(14, 0x21, true);
+      c.setUint32(16, crc, true); c.setUint32(20, data.length, true); c.setUint32(24, data.length, true);
+      c.setUint16(28, nameBytes.length, true); c.setUint32(42, offset, true);
+      directory.push(central, nameBytes);
+      offset += header.length + nameBytes.length + data.length;
+    }
+    const centralBytes = concat(directory), end = new Uint8Array(22), e = new DataView(end.buffer);
+    e.setUint32(0, 0x06054b50, true); e.setUint16(8, entries.length, true); e.setUint16(10, entries.length, true);
+    e.setUint32(12, centralBytes.length, true); e.setUint32(16, offset, true);
+    return concat([...files, centralBytes, end]);
+  }
+  function build(book, overrides = {}) {
+    const title = cleanText(overrides.title ?? book.title);
+    if (!title) throw new Error('请填写书名后再导出。');
+    const author = cleanText(overrides.author ?? book.author);
+    const language = book.language || 'zh-CN';
+    const uid = `urn:uuid:${crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const n = Math.floor(Math.random() * 16); return (c === 'x' ? n : (n & 3) | 8).toString(16); })}`;
+    const xhtml = (heading, content) => `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" xml:lang="${xml(language)}" lang="${xml(language)}"><head><title>${xml(heading)}</title><link rel="stylesheet" type="text/css" href="style.css" /></head><body>${content}</body></html>`;
+    const sections = [{ title: '书名页', file: 'title.xhtml', content: xhtml(title, `<section class="titlepage" epub:type="titlepage"><p class="eyebrow">BOOKFOLD · 折页</p><h1>${xml(title)}</h1>${author ? `<p>${xml(author)}</p>` : ''}</section>`) },
+      ...book.chapters.map((c, i) => ({ title: c.title, file: `chapter-${i + 1}.xhtml`, content: xhtml(c.title, `<section epub:type="chapter"><h1>${xml(c.title)}</h1>${c.content}</section>`) }))];
+    const nav = xhtml('目录', `<nav epub:type="toc" id="toc"><h1>目录</h1><ol>${sections.map(s => `<li><a href="${s.file}">${xml(s.title)}</a></li>`).join('')}</ol></nav>`);
+    const opf = `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="book-id" xml:lang="${xml(language)}"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="book-id">${uid}</dc:identifier><dc:title>${xml(title)}</dc:title>${author ? `<dc:creator>${xml(author)}</dc:creator>` : ''}<dc:language>${xml(language)}</dc:language><meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="css" href="style.css" media-type="text/css"/>${sections.map((s, i) => `<item id="s${i}" href="${s.file}" media-type="application/xhtml+xml"/>`).join('')}</manifest><spine>${sections.map((_, i) => `<itemref idref="s${i}"/>`).join('')}</spine></package>`;
+    return zip([
+      ['mimetype', 'application/epub+zip'],
+      ['META-INF/container.xml', '<?xml version="1.0" encoding="UTF-8"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="EPUB/package.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'],
+      ['EPUB/package.opf', opf], ['EPUB/nav.xhtml', nav],
+      ['EPUB/style.css', 'body{font-family:serif;line-height:1.85;margin:5%;overflow-wrap:break-word}h1,h2,h3{line-height:1.4;page-break-after:avoid}p{text-align:justify}blockquote{margin:1em;color:#555}pre{white-space:pre-wrap}table{max-width:100%;border-collapse:collapse}td,th{padding:.25em;border:1px solid #ccc}.titlepage{text-align:center;padding-top:25%}.titlepage h1{font-size:2em}.eyebrow{font-size:.65em;letter-spacing:.2em;text-align:center}'],
+      ...sections.map(s => [`EPUB/${s.file}`, s.content])
+    ]);
+  }
+  function base64(data) {
+    let binary = '';
+    for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
+    return btoa(binary);
+  }
+  let currentBook;
+  root.BookFold = { parse, build, base64, importHTML(html, filename) { currentBook = parse(html, filename); const { chapters, ...metadata } = currentBook; return { ...metadata, chapterTitles: chapters.map(c => c.title) }; }, exportBook(title, author) { if (!currentBook) throw new Error('请先导入 HTML。'); return base64(build(currentBook, { title, author })); } };
+  if (typeof module !== 'undefined') module.exports = root.BookFold;
+})(globalThis);
