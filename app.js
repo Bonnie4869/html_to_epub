@@ -38,7 +38,7 @@ async function importFile(file) {
     $('image-warning').hidden = !parsed.omittedImages;
     $('image-warning').textContent = `有 ${parsed.omittedImages} 张图片。本版转换文字，图片仅保留已有替代文字。`;
     $('toc-list').replaceChildren();
-    for (const heading of ['书名页', ...parsed.chapterTitles]) {
+    for (const heading of parsed.navigationTitles || ['书名页', ...parsed.chapterTitles]) {
       const li = document.createElement('li'); li.textContent = heading; $('toc-list').append(li);
     }
     $('toc').hidden = false; $('book-form').hidden = false;

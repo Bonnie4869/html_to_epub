@@ -1,5 +1,5 @@
 'use strict';
-const CACHE = 'bookfold-shell-v2';
+const CACHE = 'bookfold-shell-v3';
 const FILES = ['./', './index.html', './style.css', './app.js', './epub.js', './adapter.js', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 const url = path => new URL(path, self.registration.scope).href;
 self.addEventListener('install', event => {
