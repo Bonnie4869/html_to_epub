@@ -31,6 +31,26 @@
     const ao3 = doc.querySelector('#chapters');
     if (ao3) {
       const groups = Array.from(ao3.querySelectorAll('.chapter'));
+      // AO3 HTML downloads can put each chapter's heading, body, and endnotes
+      // next to one another, without wrapping them in a .chapter element.
+      const headingIn = node => node.nodeType === 1 && node.matches('.meta')
+        ? Array.from(node.children).find(child => child.matches('h2.heading, h3.heading, h2.title, h3.title'))
+        : null;
+      const siblingHeadings = Array.from(ao3.children).filter(headingIn);
+      function serializeMeta(node) {
+        const copy = node.cloneNode(true);
+        copy.querySelectorAll('h2.heading, h3.heading, h2.title, h3.title, .toc-heading, .endnote-link').forEach(n => n.remove());
+        const labels = { 'Chapter Summary': '章节简介', 'Chapter Notes': '章节附注', 'Chapter End Notes': '章节附注' };
+        for (const p of copy.querySelectorAll('p')) {
+          if (!labels[cleanText(p.textContent)]) continue;
+          const heading = doc.createElement('h3');
+          heading.textContent = labels[cleanText(p.textContent)];
+          p.replaceWith(heading);
+        }
+        // "See the end of the chapter" is a navigation hint, not chapter content.
+        // Keep real summary/notes blocks and omit empty heading-only metadata.
+        return copy.querySelector('.userstuff') ? serialize(copy) : '';
+      }
       if (groups.length) {
         groups.forEach((group, i) => {
           const heading = cleanText(group.querySelector('h2.title, h3.title, h2, h3')?.textContent) || `第 ${i + 1} 章`;
@@ -39,6 +59,17 @@
           group.querySelectorAll('.notes .userstuff').forEach(note => { if (!body.contains(note)) content += `<h3>章节附注</h3>${serialize(note)}`; });
           chapters.push({ title: heading, content });
         });
+      } else if (siblingHeadings.length) {
+        let chapter = null;
+        for (const node of ao3.childNodes) {
+          const heading = headingIn(node);
+          if (heading) {
+            chapter = { title: cleanText(heading.textContent) || `第 ${chapters.length + 1} 章`, content: serializeMeta(node) };
+            chapters.push(chapter);
+          } else if (chapter) {
+            chapter.content += node.nodeType === 1 && node.matches('.meta') ? serializeMeta(node) : serialize(node);
+          }
+        }
       } else {
         const copy = ao3.cloneNode(true);
         copy.querySelectorAll('.toc-heading').forEach(n => n.remove());
